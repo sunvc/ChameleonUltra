@@ -9,6 +9,8 @@
 
 APP_TIMER_DEF(m_app_sleep_timer);       //The timer for equipment sleep
 static volatile bool m_system_off_enter = false;
+// BRAVO fork: sticky flag for manual shutdown; not cleared by sleep_timer_stop/timer_start
+static volatile bool m_system_off_forced = false;
 
 extern bool g_is_ble_connected; //Link to log in BLE
 extern bool g_is_tag_emulating; //The status of the logo emulation card
@@ -59,13 +61,23 @@ void sleep_timer_start(uint32_t time_ms) {
 }
 
 /**
+ *@brief Request immediate system off (BRAVO fork: manual shutdown button)
+ *       Ignores BLE/emulation/field guards — user explicitly asked to power off.
+ */
+void sleep_request_system_off(void) {
+    app_timer_stop(m_app_sleep_timer);
+    m_system_off_forced = true;
+}
+
+/**
  *@brief Specific implementation of sleep
  *@param sysOff: The system off function implement.
  */
 void sleep_system_run(void (*sysOffSleep)(), void (*sysOnSleep)()) {
     // No task to process, sleep enter
-    if (m_system_off_enter) {
+    if (m_system_off_enter || m_system_off_forced) {
         m_system_off_enter = false;
+        m_system_off_forced = false;
         // Enter Sleep(System_OFF sleep mode) zzzzz.....
         sysOffSleep();
     } else {

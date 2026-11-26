@@ -17,6 +17,8 @@ void bravo_polling_init(void);
 void bravo_polling_on_field_wake(bool hf);
 void bravo_polling_on_button(void);
 void bravo_polling_on_sleep(void);
+// 外部显式切槽时取消轮询的原槽恢复
+void bravo_polling_cancel_restore(void);
 
 // MF1 auth-event hooks for smart poll (called from nfc_mf1.c).
 void bravo_polling_note_auth_block(uint8_t block);

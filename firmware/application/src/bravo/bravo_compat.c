@@ -12,8 +12,10 @@
 
 #include "app_status.h"
 #include "app_cmd.h"
+#include "app_timer.h"
 #include "ble.h"
 #include "ble_gap.h"
+#include "ble_main.h"
 #include "dataframe.h"
 #include "fds_util.h"
 #include "settings.h"
@@ -60,6 +62,14 @@ NRF_LOG_MODULE_REGISTER();
 #define CMD_SET_BLE_NAME               6077
 #define CMD_SET_FENCE_ACTIVE_SLOT      6068
 #define CMD_CHECK_FENCE_STATUS         6069
+#define CMD_GET_BUTTON_TOGGLE_BLE      6054  // BRAVO: 按键点击切换蓝牙开关（读）
+#define CMD_SET_BUTTON_TOGGLE_BLE      6055  // BRAVO: 按键点击切换蓝牙开关（写）
+
+#define BTN_TOGGLE_BLE_A               0x01  // reserved[0] bit0 = A 键
+#define BTN_TOGGLE_BLE_B               0x02  // reserved[0] bit1 = B 键
+// BRAVO: 用户主动关闭 BLE 的意图——纯运行时状态，不持久化。
+// 掉电/复位自动清零，避免残留导致 App 永远连不上。
+static volatile bool m_ble_user_off = false;
 
 typedef struct {
     uint8_t version;
@@ -68,7 +78,8 @@ typedef struct {
     uint8_t secret[BRAVO_KEY_LEN];
     uint8_t fence_key[BRAVO_KEY_LEN];
     uint8_t ble_name[BRAVO_BLE_NAME_LEN + 1];
-    // FDS alignment padding, reserved for future use
+    // BRAVO: reserved[0] bit0/bit1 = A/B 按键点击切换 BLE 开关；reserved[1] 保留
+    // （user_off 已改为运行时变量，不再存这里）
     uint8_t reserved[2];
 } PACKED bravo_compat_config_t;
 
@@ -76,6 +87,28 @@ STATIC_ASSERT(sizeof(bravo_compat_config_t) % 4 == 0);
 STATIC_ASSERT(sizeof(bravo_compat_config_t) == 180);
 
 static bravo_compat_config_t m_cfg;
+// 本次 BLE 会话是否由围栏扩展（PartnerAgent）发起：它只发 6069/6068，
+// 断开后不应立即关机，而是继续广播并走按键唤醒的正常休眠流程
+static bool m_fence_session = false;
+// 最近一次围栏命令的时间戳（app_timer 计数），用于覆盖系统侧后续自动连接的断开事件
+static uint32_t m_fence_last_ticks = 0;
+#define FENCE_SESSION_WINDOW_MS  (30 * 1000)
+
+bool bravo_compat_take_fence_session(void) {
+    bool v = m_fence_session;
+    m_fence_session = false;
+    return v;
+}
+
+// 近 30 秒内出现过围栏命令即视为围栏会话：PA 断开后系统会立刻自动重连再断开，
+// 那条链路也必须按“继续广播”处理，否则设备会在几秒内关机
+bool bravo_compat_fence_session_recent(void) {
+    if (m_fence_last_ticks == 0) {
+        return false;
+    }
+    uint32_t elapsed = app_timer_cnt_diff_compute(app_timer_cnt_get(), m_fence_last_ticks);
+    return elapsed < APP_TIMER_TICKS(FENCE_SESSION_WINDOW_MS);
+}
 
 static void cfg_defaults(void) {
     memset(&m_cfg, 0, sizeof(m_cfg));
@@ -248,6 +281,65 @@ data_frame_tx_t *bravo_cmd_set_disable_sleep(uint16_t cmd, uint16_t status, uint
     return ok_empty(cmd);
 }
 
+// ── BRAVO: 按键点击时额外切换 BLE 广播开关（A/B 分开）──────────────
+uint8_t bravo_compat_get_button_toggle_ble_mask(void) {
+    return m_cfg.reserved[0] & (BTN_TOGGLE_BLE_A | BTN_TOGGLE_BLE_B);
+}
+
+void bravo_compat_set_button_toggle_ble_mask(uint8_t mask) {
+    m_cfg.reserved[0] = (uint8_t)((m_cfg.reserved[0] & ~((uint8_t)(BTN_TOGGLE_BLE_A | BTN_TOGGLE_BLE_B))) |
+                                  (mask & (BTN_TOGGLE_BLE_A | BTN_TOGGLE_BLE_B)));
+    cfg_save();
+}
+
+bool bravo_compat_ble_user_off(void) {
+    return m_ble_user_off;
+}
+
+void bravo_compat_clear_ble_user_off(void) {
+    if (m_ble_user_off) {
+        m_ble_user_off = false;
+        NRF_LOG_INFO("BLE user-off cleared (button wakeup)");
+    }
+}
+
+// 按键松开时调用：若该键对应开关打开，则【单向关闭】蓝牙——
+// 停广播 + 断开所有链路。不再支持"再按一次开启"；要恢复蓝牙只能靠
+// 按键唤醒/USB 插入（check_wakeup_src）或重新上电。
+// m_ble_user_off 让断连钩子不重广播、不让系统伙伴服务回连。
+// 休眠唤醒的第一次按键由 app_main 的 skip_once 跳过，不会抢占。
+void bravo_compat_button_toggle_ble(char which) {
+    uint8_t bit = (which == 'a' || which == 'A') ? BTN_TOGGLE_BLE_A : BTN_TOGGLE_BLE_B;
+    if ((bravo_compat_get_button_toggle_ble_mask() & bit) == 0) {
+        return;
+    }
+    // 已经关着（无广播无连接）就不重复操作
+    if (!advertising_is_running() && !g_is_ble_connected) {
+        return;
+    }
+    // 真正关闭：停广播 + 断开所有链路。手机靠配对直连时不依赖广播，
+    // 只停广播断不干净，必须主动断链。
+    advertising_stop();
+    m_ble_user_off = true;
+    NRF_LOG_INFO("Button %c BLE OFF (advertising stop + disconnect all)", which);
+    ble_disconnect_all();
+}
+
+data_frame_tx_t *bravo_cmd_get_button_toggle_ble(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
+    (void)status; (void)length; (void)data;
+    uint8_t v = bravo_compat_get_button_toggle_ble_mask();
+    return data_frame_make(cmd, STATUS_SUCCESS, 1, &v);
+}
+
+data_frame_tx_t *bravo_cmd_set_button_toggle_ble(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
+    (void)status;
+    if (length != 1) {
+        return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
+    }
+    bravo_compat_set_button_toggle_ble_mask(data[0]);
+    return ok_empty(cmd);
+}
+
 data_frame_tx_t *bravo_cmd_get_ble_name(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
     (void)status; (void)length; (void)data;
     return get_stored_string(cmd, m_cfg.ble_name);
@@ -285,6 +377,8 @@ static data_frame_tx_t *rewrap(uint16_t outer_cmd, data_frame_tx_t *sub) {
 
 data_frame_tx_t *bravo_cmd_set_fence_active_slot(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
     (void)status;
+    m_fence_session = true;
+    m_fence_last_ticks = app_timer_cnt_get();
     // Companion app sends SET_ACTIVE_SLOT_BY_FENCE as a 1-byte slot index;
     // activate that slot (fence-triggered switch).
     if (length == 1) {
@@ -293,8 +387,12 @@ data_frame_tx_t *bravo_cmd_set_fence_active_slot(uint16_t cmd, uint16_t status, 
             return data_frame_make(cmd, STATUS_PAR_ERR, 0, NULL);
         }
         uint8_t now = tag_emulation_get_slot();
+        // 用户可见槽位被显式改成围栏目标：取消轮询原槽恢复，并立即落盘，
+        // 否则下一次休眠（system_off_enter → bravo_polling_on_sleep）会把槽位覆盖回去
+        bravo_polling_cancel_restore();
         tag_emulation_change_slot(slot, true);
         apply_slot_change(now, slot);  // LED marquee to the new slot
+        tag_emulation_save();
         return data_frame_make(cmd, STATUS_SUCCESS, 0, NULL);
     }
     // Legacy forwarder form: 3-byte [slot, subcmd BE16].
@@ -345,6 +443,8 @@ data_frame_tx_t *bravo_cmd_fence_block_write(uint16_t cmd, uint16_t status, uint
 
 data_frame_tx_t *bravo_cmd_check_fence_status(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
     (void)status;
+    m_fence_session = true;
+    m_fence_last_ticks = app_timer_cnt_get();
     // The companion app probes fence support with a zero-length 6069 and
     // classifies the response by its status/payload. Answer "supported".
     if (length == 0) {

@@ -24,6 +24,7 @@
 #include "hw_connect.h"
 #include "settings.h"
 #include "bravo_ble_guard.h" // BRAVO fork hook
+#include "bravo_compat.h"    // BRAVO: 尊重用户 BLE 关闭意图
 
 #define NRF_LOG_MODULE_NAME ble_main
 #include "nrf_log.h"
@@ -93,6 +94,12 @@ uint16_t          batt_lvl_in_milli_volts = 0;
 uint8_t           percentage_batt_lvl = 0;
 static nrf_saadc_value_t adc_buf[ADC_BUF_COUNT][ADC_BUF_SIZE];
 static uint16_t   m_conn_handle          = BLE_CONN_HANDLE_INVALID;                 /**< Handle of the current connection. */
+// BRAVO fork: 2 条并发链路（手机系统对已配对设备会自动建连并占用一条），
+// 记录所有活动句柄，睡眠与广告判断都基于“是否还有任意连接”
+static uint16_t   m_conn_handles[NRF_SDH_BLE_PERIPHERAL_LINK_COUNT] = {0};
+static uint8_t    m_conn_count           = 0;
+// 最近一次收到请求的链路，响应回这条链路
+static uint16_t   m_response_conn_handle = BLE_CONN_HANDLE_INVALID;
 static uint16_t   m_ble_nus_max_data_len = BLE_GATT_ATT_MTU_DEFAULT - 3;            /**< Maximum length of data (in bytes) that can be transmitted to the peer by the Nordic UART service module. */
 lf_adc_callback_t m_lf_adc_callback      = NULL;
 
@@ -103,6 +110,8 @@ static ble_uuid_t m_adv_uuids[]          =                                      
 };
 volatile bool g_is_ble_connected = false;
 volatile bool g_is_low_battery_shutdown = false;
+// BRAVO fork: 广播运行状态跟踪（供按键 TOGGLE_BLE 判断当前开/关）
+static volatile bool m_advertising_running = false;
 static ble_opt_t m_static_pin_option;
 
 // Simple function to provide an index to the next input buffer
@@ -185,6 +194,8 @@ static void nus_data_handler(ble_nus_evt_t *p_evt) {
     if (p_evt->type == BLE_NUS_EVT_RX_DATA) {
         NRF_LOG_DEBUG("Received data from BLE NUS.");
         NRF_LOG_HEXDUMP_DEBUG(p_evt->params.rx_data.p_data, p_evt->params.rx_data.length);
+        // BRAVO fork: 记录请求来源链路，响应回同一条链路（并发链路时不能固定用 m_conn_handle）
+        m_response_conn_handle = p_evt->conn_handle;
         data_frame_receive((uint8_t *)(p_evt->params.rx_data.p_data), p_evt->params.rx_data.length);
     }
 }
@@ -199,7 +210,8 @@ void nus_data_response(uint8_t *p_data, uint16_t length) {
     uint16_t count = 0;
     do {
         remain = MIN(m_ble_nus_max_data_len, remain);
-        err_code = ble_nus_data_send(&m_nus, p_data + count, &remain, m_conn_handle);
+        uint16_t target = m_response_conn_handle != BLE_CONN_HANDLE_INVALID ? m_response_conn_handle : m_conn_handle;
+        err_code = ble_nus_data_send(&m_nus, p_data + count, &remain, target);
         // NRF_LOG_INFO("Data send length(amount): %d", remain);
         if (err_code == NRF_SUCCESS) {
             count += remain;
@@ -429,19 +441,50 @@ static void ble_evt_handler(ble_evt_t const *p_ble_evt, void *p_context) {
     switch (p_ble_evt->header.evt_id) {
         case BLE_GAP_EVT_CONNECTED:
             sleep_timer_stop();
+            // 连接建立后 SoftDevice 自动停止广播，同步标志，
+            // 避免按键 TOGGLE_BLE 把"已连接"误判为"广播开"
+            m_advertising_running = false;
+            // BRAVO: 有主机成功连上，说明要用蓝牙了，清除"用户主动关 BLE"意图。
+            // 否则 user_off 一直为真，断连钩子永不重广播 → 设备再不可发现 → App inner error。
+            bravo_compat_clear_ble_user_off();
 
             NRF_LOG_INFO("Connected");
             m_conn_handle = p_ble_evt->evt.gap_evt.conn_handle;
+            // BRAVO fork: 记录活动句柄，支持 2 条链路（系统自动连接 + 扩展连接）
+            if (m_conn_count < NRF_SDH_BLE_PERIPHERAL_LINK_COUNT) {
+                m_conn_handles[m_conn_count++] = m_conn_handle;
+            }
             err_code = nrf_ble_qwr_conn_handle_assign(&m_qwr, m_conn_handle);
-            APP_ERROR_CHECK(err_code);
+            // 第二条链路时 QWR 可能返回非成功：只记录，不能用 APP_ERROR_CHECK 复位设备
+            if (err_code != NRF_SUCCESS) {
+                NRF_LOG_WARNING("qwr assign for handle %d returned 0x%x", m_conn_handle, err_code);
+            }
             g_is_ble_connected = true;
             break;
 
         case BLE_GAP_EVT_DISCONNECTED:
             NRF_LOG_INFO("Disconnected");
             // LED indication will be changed when advertising starts.
-            m_conn_handle = BLE_CONN_HANDLE_INVALID;
-            g_is_ble_connected = false;
+            {
+                uint16_t gone = p_ble_evt->evt.gap_evt.conn_handle;
+                for (uint8_t i = 0; i < m_conn_count; i++) {
+                    if (m_conn_handles[i] == gone) {
+                        m_conn_handles[i] = m_conn_handles[m_conn_count - 1];
+                        m_conn_count--;
+                        break;
+                    }
+                }
+                if (gone == m_conn_handle) {
+                    m_conn_handle = m_conn_count > 0 ? m_conn_handles[m_conn_count - 1] : BLE_CONN_HANDLE_INVALID;
+                }
+                g_is_ble_connected = m_conn_count > 0;
+                // 还有另一条链路时不做关机/广告决策
+                if (m_conn_count > 0) {
+                    break;
+                }
+            }
+            // 断开瞬间广播已停（若 hook 决定重广播，advertising_start 会再置 true）
+            m_advertising_running = false;
             bool bravo_stay_awake = bravo_ble_on_disconnected(); // BRAVO fork hook
             // call sleep_timer_start *after* unsetting g_is_ble_connected,
             // unless permanent-awake mode asked to keep the device up
@@ -467,7 +510,8 @@ static void ble_evt_handler(ble_evt_t const *p_ble_evt, void *p_context) {
             if (settings_get_ble_pairing_enable_first_load()) {
                 NRF_LOG_DEBUG("Pairing is enable, The BLE_GAP_EVT_SEC_PARAMS_REQUEST event is handled by the pairing manager.");
             } else {
-                err_code = sd_ble_gap_sec_params_reply(m_conn_handle, BLE_GAP_SEC_STATUS_PAIRING_NOT_SUPP, NULL, NULL);
+                err_code = sd_ble_gap_sec_params_reply(p_ble_evt->evt.gap_evt.conn_handle,
+                                                       BLE_GAP_SEC_STATUS_PAIRING_NOT_SUPP, NULL, NULL);
                 APP_ERROR_CHECK(err_code);
             }
             break;
@@ -482,7 +526,7 @@ static void ble_evt_handler(ble_evt_t const *p_ble_evt, void *p_context) {
 
         case BLE_GATTS_EVT_SYS_ATTR_MISSING:
             // No system attributes have been stored.
-            err_code = sd_ble_gatts_sys_attr_set(m_conn_handle, NULL, 0, 0);
+            err_code = sd_ble_gatts_sys_attr_set(p_ble_evt->evt.gatts_evt.conn_handle, NULL, 0, 0);
             APP_ERROR_CHECK(err_code);
             break;
 
@@ -613,20 +657,31 @@ static void whitelist_set(pm_peer_id_list_skip_t skip) {
 /**@brief Function for starting advertising.
  */
 void advertising_start(bool erase_bonds) {
+    // BRAVO fork: 不在入口全局拦截 user_off——那会让 App 永远连不上
+    // （关过 BLE 后按键/USB/首次上电唤醒全被拦，且按键不一定被按）。
+    // "防自动回连" 改由断连钩子 bravo_ble_on_disconnected 尊重 user_off 实现；
+    // 用户主动的唤醒（按键/USB）则应正常开广播。
     if (erase_bonds == true && settings_get_ble_pairing_enable_first_load()) {
         // Advertising is started by PM_EVT_PEERS_DELETE_SUCCEEDED event.
         // So we don't call `ble_advertising_start()` after `delete_bonds_all()`.
         delete_bonds_all();
     } else {
         // The only peripheral link is in use, advertising restarts when it disconnects
-        if (m_conn_handle != BLE_CONN_HANDLE_INVALID) {
+        if (m_conn_count >= NRF_SDH_BLE_PERIPHERAL_LINK_COUNT) {
             return;
         }
         if (settings_get_ble_pairing_enable_first_load()) {
             whitelist_set(PM_PEER_ID_LIST_SKIP_NO_ID_ADDR);
         }
         ret_code_t ret = ble_advertising_start(&m_advertising, BLE_ADV_MODE_FAST);
-        APP_ERROR_CHECK(ret);
+        // BRAVO fork: 断开回调里重新开广播时，上游可能已经处于广播态，
+        // ble_advertising_start 返回 INVALID_STATE；断言会让设备复位（表现为开机动画），
+        // 这里按“已在广播”处理
+        if (ret != NRF_SUCCESS && ret != NRF_ERROR_INVALID_STATE) {
+            APP_ERROR_CHECK(ret);
+        }
+        // INVALID_STATE 表示本来就在广播，同样视为运行中
+        m_advertising_running = true;
     }
 }
 
@@ -634,7 +689,39 @@ void advertising_start(bool erase_bonds) {
  * @brief Function for stop advertising.
  */
 void advertising_stop(void) {
-    sd_ble_gap_adv_stop(m_advertising.adv_handle);
+    ret_code_t ret = sd_ble_gap_adv_stop(m_advertising.adv_handle);
+    // 未处于广播时返回 NRF_ERROR_INVALID_STATE，视为已经停止
+    if (ret == NRF_SUCCESS || ret == NRF_ERROR_INVALID_STATE) {
+        m_advertising_running = false;
+    }
+}
+
+bool advertising_is_running(void) {
+    return m_advertising_running;
+}
+
+// BRAVO fork: 断开所有活动 BLE 链路。PA 围栏会话下用户按 toggle 关蓝牙时，
+// 仅停广播不足以让手机停止自动回连——必须主动断开链路。
+// 断开是异步的：sd_ble_gap_disconnect 后 BLE_GAP_EVT_DISCONNECTED 逐个到达；
+// 断连钩子(bravo_ble_on_disconnected)见到 user_off 意图不会重开广播。
+void ble_disconnect_all(void) {
+    // 先快照所有句柄：disconnect 事件可能同步改动 m_conn_handles/m_conn_count，
+    // 直接遍历原数组会漏断或重复断，导致"断一条另一条又连上"。
+    uint16_t handles[NRF_SDH_BLE_PERIPHERAL_LINK_COUNT];
+    uint8_t n = m_conn_count;
+    for (uint8_t i = 0; i < n; i++) {
+        handles[i] = m_conn_handles[i];
+    }
+    for (uint8_t i = 0; i < n; i++) {
+        uint16_t handle = handles[i];
+        if (handle == BLE_CONN_HANDLE_INVALID) {
+            continue;
+        }
+        ret_code_t err = sd_ble_gap_disconnect(handle, BLE_HCI_REMOTE_USER_TERMINATED_CONNECTION);
+        if (err != NRF_SUCCESS && err != NRF_ERROR_BUSY) {
+            NRF_LOG_WARNING("disconnect handle %u failed: 0x%x", handle, err);
+        }
+    }
 }
 
 /**@brief Function for handling Peer Manager events.

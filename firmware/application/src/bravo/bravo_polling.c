@@ -246,6 +246,15 @@ void bravo_polling_on_sleep(void) {
     }
 }
 
+// 外部（围栏切槽/主动切槽）已经改变了用户可见槽位：取消轮询的原槽恢复，
+// 否则关机前会把刚切的槽覆盖回轮询开始前的原槽
+void bravo_polling_cancel_restore(void) {
+    if (m_original_saved) {
+        NRF_LOG_INFO("Auto polling: cancel restore of slot %d", m_original_slot);
+        m_original_saved = false;
+    }
+}
+
 data_frame_tx_t *bravo_cmd_get_auto_polling(uint16_t cmd, uint16_t status, uint16_t length, uint8_t *data) {
     (void)status;
     (void)length;

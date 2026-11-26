@@ -20,6 +20,8 @@
 void sleep_timer_init(void);
 void sleep_timer_start(uint32_t time_ms);
 void sleep_timer_stop(void);
+// BRAVO fork: request an immediate system-off on the next main loop iteration
+void sleep_request_system_off(void);
 void sleep_system_run(void (*sysOffSleep)(), void (*sysOnSleep)());
 
 #endif
