@@ -76,6 +76,11 @@ void tag_mode_enter(void) {
  * @brief Function for light up led by slot index
  */
 void light_up_by_slot(void) {
+    // BRAVO fork: 先停 PWM 动画再点灯。开机/切槽动画（rgb_marquee_sweep_to 等）
+    // 以 NRF_DRV_PWM_FLAG_LOOP 结尾，函数返回后 PWM 仍持续驱动 output_pins 里的
+    // 几个 LED 引脚，此时仅靠 GPIO set/clear 无法覆盖被 PWM 接管的引脚——
+    // 表现为"场唤醒后同时亮两个卡槽灯"。stop 会 stop+uninit PWM，释放引脚
+    rgb_marquee_stop();
     uint32_t *led_pins = hw_get_led_array();
     // The current lighting logic has not changed very much, so we only need to light up the specified lamp for the time being.
     // BRAVO fork hook: 32 slots share the 8 physical LEDs

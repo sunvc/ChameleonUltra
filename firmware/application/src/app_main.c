@@ -311,7 +311,17 @@ static void button_init(void) {
 static void system_off_enter(void) {
     ret_code_t ret;
     m_system_off_processing = true;
-    bravo_polling_on_sleep(); // BRAVO fork hook: restore pre-poll slot
+    // BRAVO fork: 关机保持当前槽，不再恢复轮询前的原槽。
+    // 原 on_sleep() 会把槽位切回"贴卡前"的槽——围栏切槽→刷卡→关机后
+    // 会跳回旧槽，下次开机模拟错误的卡。这里只清恢复标志，保留当前槽。
+    bravo_polling_cancel_restore();
+    // BRAVO fork: 进休眠前确保回到模拟卡模式并按当前槽重新启用场唤醒。
+    // reader_mode_enter() 会 sense_end()（注释明确：关掉后 NFC 无法唤醒 MCU）
+    // 并把 HF 天线切到读卡方向；若之后没有 tag_mode_enter() 恢复，设备睡后
+    // 贴卡既唤不醒、也模拟不了——表现为"睡眠时放刷卡器上没反应"。
+    // tag_mode_enter 内部会切回模拟天线并 sense_run；
+    // nfc_tag_14a_sense_switch 状态机幂等，已在模拟模式时无副作用
+    tag_mode_enter();
     // Save tag data
     tag_emulation_save();
 
