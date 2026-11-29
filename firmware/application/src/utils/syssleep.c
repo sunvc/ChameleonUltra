@@ -61,15 +61,6 @@ void sleep_timer_start(uint32_t time_ms) {
 }
 
 /**
- *@brief Request immediate system off (BRAVO fork: manual shutdown button)
- *       Ignores BLE/emulation/field guards — user explicitly asked to power off.
- */
-void sleep_request_system_off(void) {
-    app_timer_stop(m_app_sleep_timer);
-    m_system_off_forced = true;
-}
-
-/**
  *@brief Specific implementation of sleep
  *@param sysOff: The system off function implement.
  */

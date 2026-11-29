@@ -84,12 +84,6 @@ volatile bool m_is_field_on = false;
 // cpu reset reason
 static uint32_t m_reset_source;
 static uint32_t m_gpregret_val;
-// BRAVO: 刚从 System OFF 唤醒后的一小段窗口内跳过 BLE 关闭，
-// 避免"唤醒那一下按键"被当成关闭。用时间窗口而非一次性标志——
-// 唤醒按键的 release 事件常在复位中丢失，一次性标志会残留到开机后
-// 第一次主动按键，导致"开机后要按两次才能关"。
-#define BLE_WAKE_SKIP_WINDOW_MS  600
-static volatile uint32_t m_ble_wake_ticks = 0;
 
 #define GPREGRET_CLEAR_VALUE_DEFAULT (0xFFFFFFFFUL)
 #define RESET_ON_LF_FIELD_EXISTS_Msk (1UL)
@@ -499,14 +493,7 @@ static void check_wakeup_src(void) {
 
     if (m_reset_source & NRF_POWER_RESETREAS_OFF_MASK) {
         NRF_LOG_INFO("WakeUp from button");
-        // 按键唤醒保持原行为：先清掉"用户主动关 BLE"意图，再开广播。
-        // 若该键开了 toggle，本次唤醒按键跳过 toggle，避免刚开广播就被切掉；
-        // 之后醒着状态下的按键才正常 toggle。
-        bravo_compat_clear_ble_user_off();
         advertising_start(false);
-        if (bravo_compat_get_button_toggle_ble_mask() != 0) {
-            m_ble_wake_ticks = app_timer_cnt_get();
-        }
 
         // Button wake-up boot animation
         uint8_t animation_config = settings_get_animation_config();
@@ -1068,12 +1055,6 @@ static void run_button_function_by_settings(settings_button_function_t sbf) {
             show_battery();
             break;
 
-        case SettingsButtonShutdown:
-            // BRAVO fork: power off on button press (system off, wake = reset)
-            NRF_LOG_INFO("Button shutdown requested");
-            sleep_request_system_off();
-            break;
-
         default:
             NRF_LOG_ERROR("Unsupported button function");
             break;
@@ -1090,27 +1071,11 @@ static void button_press_process(void) {
             battery_status_display_on_button_cancel();
             return;
         }
-        // BRAVO: 唤醒后 600ms 窗口内的按键不触发 BLE 关闭（唤醒那一下）。
-        // 用时间窗口避免一次性标志残留导致开机后第一次按键被跳过。
-        bool skip_toggle = false;
-        if (m_ble_wake_ticks != 0) {
-            uint32_t elapsed = app_timer_cnt_diff_compute(app_timer_cnt_get(), m_ble_wake_ticks);
-            if (elapsed < APP_TIMER_TICKS(BLE_WAKE_SKIP_WINDOW_MS)) {
-                skip_toggle = true;
-            } else {
-                m_ble_wake_ticks = 0; // 窗口已过，复用前清零
-            }
-        }
         if (m_is_a_btn_release) {
             settings_button_function_t act = m_is_btn_long_press
                 ? (settings_button_function_t)settings_get_long_button_press_config('a')
                 : (settings_button_function_t)settings_get_button_press_config('a');
             run_button_function_by_settings(act);
-            // BRAVO fork: 额外控制——A 键开启"点击切换蓝牙"时切广播；
-            // 关机动作或刚唤醒的那一次按键跳过，避免竞态/一按就激活蓝牙
-            if (act != SettingsButtonShutdown && !skip_toggle) {
-                bravo_compat_button_toggle_ble('a');
-            }
             m_is_a_btn_release = false;
         }
         if (m_is_b_btn_release) {
@@ -1118,11 +1083,6 @@ static void button_press_process(void) {
                 ? (settings_button_function_t)settings_get_long_button_press_config('b')
                 : (settings_button_function_t)settings_get_button_press_config('b');
             run_button_function_by_settings(act);
-            // BRAVO fork: 额外控制——B 键开启"点击切换蓝牙"时切广播；
-            // 关机动作或刚唤醒的那一次按键跳过
-            if (act != SettingsButtonShutdown && !skip_toggle) {
-                bravo_compat_button_toggle_ble('b');
-            }
             m_is_b_btn_release = false;
         }
         // Disable led marquee for usb at button pressed.

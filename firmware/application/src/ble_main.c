@@ -441,13 +441,6 @@ static void ble_evt_handler(ble_evt_t const *p_ble_evt, void *p_context) {
     switch (p_ble_evt->header.evt_id) {
         case BLE_GAP_EVT_CONNECTED:
             sleep_timer_stop();
-            // 连接建立后 SoftDevice 自动停止广播，同步标志，
-            // 避免按键 TOGGLE_BLE 把"已连接"误判为"广播开"
-            m_advertising_running = false;
-            // BRAVO: 有主机成功连上，说明要用蓝牙了，清除"用户主动关 BLE"意图。
-            // 否则 user_off 一直为真，断连钩子永不重广播 → 设备再不可发现 → App inner error。
-            bravo_compat_clear_ble_user_off();
-
             NRF_LOG_INFO("Connected");
             m_conn_handle = p_ble_evt->evt.gap_evt.conn_handle;
             // BRAVO fork: 记录活动句柄，支持 2 条链路（系统自动连接 + 扩展连接）
