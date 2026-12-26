@@ -20,6 +20,7 @@ void advertising_stop(void);
 bool advertising_is_running(void);
 // BRAVO fork: 断开所有活动 BLE 链路（PA 围栏会话下按键关蓝牙时用）
 void ble_disconnect_all(void);
+void ble_disconnect(void);
 void delete_bonds_all(void);
 void nus_data_response(uint8_t *p_data, uint16_t length);
 bool is_nus_working(void);
