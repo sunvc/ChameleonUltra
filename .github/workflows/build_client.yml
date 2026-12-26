@@ -29,7 +29,7 @@ jobs:
             bundle_command: |
               (cd software/dist && zip -r "$OLDPWD/client-linux.zip" .)
           - name: macos
-            os: macos-latest
+            os: macos-13
             pre_command: |
               true
             bundle_command: |
